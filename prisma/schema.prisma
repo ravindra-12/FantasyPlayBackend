@@ -1,0 +1,72 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id        String   @id @default(cuid())
+  email     String?  @unique
+  phone     String?  @unique
+  avatar    Bytes?
+  status    UserStatus @default(ACTIVE)
+  sessions UserSession[]
+  settings UserSettings?
+  history UserStatusHistory[]
+  name      String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+enum UserStatus {
+  ACTIVE
+  BLOCKED
+  DELETION_REQUESTED
+}
+
+model OtpVerification {
+  phone String @id
+  digest String
+  sentAt DateTime @db.Timestamptz(3)
+  expiresAt DateTime @db.Timestamptz(3)
+  attempts Int @default(0)
+  windowStart DateTime @db.Timestamptz(3)
+  sends Int
+  @@index([expiresAt])
+}
+
+model UserSession {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId],references:[id])
+  revoked Boolean @default(false)
+  tokens RefreshToken[]
+  @@index([userId, revoked])
+}
+
+model RefreshToken {
+  digest String @id
+  sessionId String
+  session UserSession @relation(fields:[sessionId],references:[id])
+  expiresAt DateTime @db.Timestamptz(3)
+  used Boolean @default(false)
+  @@index([sessionId])
+}
+
+model UserSettings {
+  userId String @id
+  user User @relation(fields:[userId],references:[id])
+  notificationsEnabled Boolean @default(true)
+}
+
+model UserStatusHistory {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId],references:[id])
+  status UserStatus
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  @@index([userId, createdAt])
+}

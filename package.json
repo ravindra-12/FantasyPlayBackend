@@ -1,0 +1,43 @@
+{
+  "name": "fantasyplay",
+  "version": "1.0.0",
+  "description": "fantastPlay Backend",
+  "main": "dist/server.js",
+  "scripts": {
+    "docs:export": "tsx scripts/export-openapi.ts",
+    "test": "tsx --test tests/*.test.ts",
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "prisma:generate": "prisma generate",
+    "prisma:migrate": "prisma migrate dev",
+    "prisma:studio": "node --require ./scripts/studio-engine.cjs ./node_modules/prisma/build/index.js studio"
+  },
+  "dependencies": {
+    "@prisma/client": "6.19.3",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "helmet": "^8.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "multer": "^2.5.0",
+    "redis": "^5.12.4",
+    "sharp": "^0.35.5",
+    "swagger-ui-express": "^5.0.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@apidevtools/swagger-parser": "^13.1.0",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.3",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/multer": "^2.3.0",
+    "@types/node": "^22.15.3",
+    "@types/swagger-ui-express": "^4.1.8",
+    "prisma": "6.19.3",
+    "tsx": "^4.19.4",
+    "typescript": "^5.9.3"
+  },
+  "author": "",
+  "license": "ISC"
+}
