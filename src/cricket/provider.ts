@@ -18,6 +18,7 @@ export const match = person.extend({
     venue: z.string().nullish(),
     dateTimeGMT: z.string().optional(),
     series_id: id.optional(),
+    seriesName: z.string().optional(),
     fantasyEnabled: z.boolean().optional(),
     matchStarted: z.boolean().optional(),
     matchEnded: z.boolean().optional(),
@@ -65,7 +66,11 @@ export const points = z.object({
     totals: z.array(pointsRow),
 });
 export type MatchPoints = z.infer<typeof points>;
+export const series = person;
+export const seriesInfo = z.object({ info: series, matchList: z.array(match) });
 export const schemas = {
+    series: z.array(series),
+    series_info: seriesInfo,
     matches: z.array(match),
     currentMatches: z.array(match),
     match_info: match,
@@ -107,7 +112,11 @@ export class CricApi {
         ruleset = 0,
     ): Promise<{ data: Payload<E>; quota: Quota }> {
         const url = new URL(this.base.replace(/\/$/, "") + "/" + endpoint);
-        if (endpoint === "matches" || endpoint === "currentMatches")
+        if (
+            endpoint === "series" ||
+            endpoint === "matches" ||
+            endpoint === "currentMatches"
+        )
             url.searchParams.set(
                 "offset",
                 String(z.coerce.number().int().nonnegative().parse(scope)),
@@ -156,6 +165,7 @@ export class CricApi {
         const result = schemas[endpoint].safeParse(body.data);
         if (
             !result.success ||
+            (endpoint === "series_info" && body.data.info.id !== scope) ||
             JSON.stringify(result.data).includes(this.key) ||
             ((endpoint === "match_info" || endpoint === "match_scorecard") &&
                 body.data.id !== scope) ||

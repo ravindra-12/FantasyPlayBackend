@@ -21,6 +21,7 @@ const basic = {
     name: "India v Test Visitors",
     status: "Live",
     teams: ["India", "Test Visitors"],
+    series_id: id,
     fantasyEnabled: true,
     matchStarted: true,
 };
@@ -37,6 +38,8 @@ const evaluation = {
     totals: [{ ...player, points: -2 }],
 };
 const fixtures: Record<Endpoint, unknown> = {
+    series: [{ id, name: "Test Series" }],
+    series_info: { info: { id, name: "Test Series" }, matchList: [basic] },
     matches: [basic, { ...basic, id: other }],
     currentMatches: [basic],
     match_info: basic,
@@ -70,9 +73,9 @@ test("temporary request throttling preserves the provider retry interval", async
             e.quota.hitsToday === 4,
     );
 });
-test("six documented CricAPI request shapes and safe validated outputs", async () => {
+test("documented CricAPI request shapes and safe validated outputs", async () => {
     for (const endpoint of Object.keys(fixtures) as Endpoint[]) {
-        const list = ["matches", "currentMatches"].includes(endpoint);
+        const list = ["series", "matches", "currentMatches"].includes(endpoint);
         const api = new CricApi(fakeKey, async (input) => {
             const u = new URL(String(input));
             assert.equal(u.pathname, "/v1/" + endpoint);
@@ -208,6 +211,19 @@ test("selected-match sync, concurrency, persistence, cache, quota and final reco
     tick();
     await worker().run(list);
     assert.equal(await db.cricketMatch.count(), 1);
+    const draftCalls = calls.length;
+    await worker().tick();
+    assert.equal(calls.length, draftCalls);
+    await db.cricketCatalogSeries.update({
+        where: { id },
+        data: { status: "ACTIVE" },
+    });
+    await worker().tick();
+    assert.equal(calls.length, draftCalls);
+    await db.cricketMatch.update({
+        where: { id },
+        data: { publication: "ACTIVE" },
+    });
     await worker().tick();
     assert.ok(!calls.includes("match_points"));
     assert.equal(await db.cricketPlayer.count(), 1);
@@ -222,6 +238,29 @@ test("selected-match sync, concurrency, persistence, cache, quota and final reco
     await Promise.all(
         Array.from({ length: 100 }, () => read.read(id, "scorecard")),
     );
+    assert.equal((await read.list()).length, 1);
+    await db.cricketMatch.update({
+        where: { id },
+        data: { publication: "INACTIVE" },
+    });
+    assert.deepEqual(await read.list(), []);
+    await assert.rejects(read.read(id, "scorecard"), { status: 404 });
+    await db.cricketMatch.update({
+        where: { id },
+        data: { publication: "ACTIVE" },
+    });
+    await db.cricketCatalogSeries.update({
+        where: { id },
+        data: { status: "INACTIVE" },
+    });
+    assert.deepEqual(await read.list(), []);
+    for (const part of ["summary", "players", "scorecard"] as const)
+        await assert.rejects(read.read(id, part), { status: 404 });
+    assert.ok((await read.read(id, "scorecard", false)).value);
+    await db.cricketCatalogSeries.update({
+        where: { id },
+        data: { status: "ACTIVE" },
+    });
     cache.clear();
     assert.ok((await read.read(id, "scorecard")).value);
     const offline = new CricketReads(db, c, async () => {
@@ -296,6 +335,50 @@ test("selected-match sync, concurrency, persistence, cache, quota and final reco
     limit = false;
     await worker().run(score);
     assert.equal(calls.length, exhausted + 1);
+    const discoveryConfig = { ...c, ids: [] };
+    const discover = new CricketWorker(
+        db,
+        discoveryConfig,
+        api,
+        lease,
+        () => new Date(now),
+    );
+    await enqueue(db, discoveryConfig, { endpoint: "series", offset: 0 });
+    await discover.tick();
+    assert.equal(
+        (await db.cricketCatalogSeries.findUniqueOrThrow({ where: { id } }))
+            .name,
+        "Test Series",
+    );
+    await enqueue(db, discoveryConfig, { endpoint: "series_info", id });
+    await discover.tick();
+    assert.ok(
+        Array.isArray(
+            (await db.cricketCatalogSeries.findUniqueOrThrow({ where: { id } }))
+                .fixtures,
+        ),
+    );
+    await enqueue(db, discoveryConfig, {
+        endpoint: "currentMatches",
+        offset: 0,
+    });
+    await discover.tick();
+    assert.equal(
+        (
+            await db.cricketCatalogPage.findUniqueOrThrow({
+                where: { key: "currentMatches:0:0" },
+            })
+        ).fixtures[0].id,
+        id,
+    );
+    assert.equal(
+        (
+            await db.cricketCatalogPage.findUniqueOrThrow({
+                where: { key: "matches:0:0" },
+            })
+        ).fixtures.length,
+        2,
+    );
     // Read-only HTTP routes use the standard response envelope and cannot dispatch upstream.
     process.env.CRICKET_MATCH_IDS = id;
     const token = randomUUID();

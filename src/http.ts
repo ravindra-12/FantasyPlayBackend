@@ -23,6 +23,7 @@ import { registerUsers } from "./user/user.routes.js";
 import { profile } from "./user/user.validation.js";
 import { registerHealth } from "./health/health.routes.js";
 import { rateLimit, redisReady } from "./infra.js";
+import { registerContests } from "./contests.js";
 import { registerCricket } from "./cricket/routes.js";
 import type { CricketCache } from "./cricket/reads.js";
 import { requireCricketOperator } from "./cricket/operator.js";
@@ -55,6 +56,8 @@ export function createApp(
     requireAdmin?: (authorization: string, permission: string) => Promise<void>,
     cricketCache?: () => Promise<CricketCache>,
 ) {
+    const catalogBody = express.json({ limit: "2mb" }),
+        defaultBody = express.json({ limit: "32kb" });
     const db = identity.db;
     const adminAuth = new AdminAuth(db);
     const app = express();
@@ -74,7 +77,10 @@ export function createApp(
     app.use(
         helmet(), // security headers
         cors({ origin: process.env.CORS_ORIGIN || false }), // CORS (off by default)
-        express.json({ limit: "32kb" }), // JSON body parser, 32kb max
+        (req: Request, res: Response, next: express.NextFunction) =>
+            (req.path === "/api/v1/admin/cricket/catalog/file"
+                ? catalogBody
+                : defaultBody)(req, res, next), // JSON body parser, 32kb max
     );
 
     /* ------------------------------ Route builder ---------------------------- */
@@ -97,6 +103,8 @@ export function createApp(
         // Auth and user routes are served under the /api/v1 prefix
         const url =
             opt.cricket ||
+            path === "/contests" ||
+            path.startsWith("/contests/") ||
             path.startsWith("/admin/") ||
             path.startsWith("/auth/") ||
             path.startsWith("/users/")
@@ -105,15 +113,17 @@ export function createApp(
 
         // Swagger group name
         const adminRoute = path.startsWith("/admin/auth/");
-        const tag = adminRoute
-            ? "Admin authentication"
-            : opt.cricket
-              ? "Cricket"
-              : path.startsWith("/auth/")
-                ? "Authentication"
-                : path.startsWith("/users/")
-                  ? "Users"
-                  : "Health";
+        const tag = /^(\/admin)?\/contests(\/|$)/.test(path)
+            ? "Contests"
+            : adminRoute
+              ? "Admin authentication"
+              : opt.cricket
+                ? "Cricket"
+                : path.startsWith("/auth/")
+                  ? "Authentication"
+                  : path.startsWith("/users/")
+                    ? "Users"
+                    : "Health";
 
         const status = opt.status ?? 200;
 
@@ -391,6 +401,7 @@ export function createApp(
     registerAuth(route, new AuthController(identity), users.profile);
     registerUsers(route, users);
     registerCricket(route, db, cricketCache);
+    registerContests(route, db);
     registerAdminAuth(route, adminAuth);
 
     /* ------------------------- Swagger / OpenAPI docs ------------------------ */

@@ -1,3 +1,4 @@
+import { selectedMatches } from "./series.js";
 import type { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { connected } from "../infra.js";
@@ -23,12 +24,29 @@ export class CricketReads {
         private c: Config,
         private cache: () => Promise<CricketCache> = connected,
     ) {}
-    async list() {
+    async list(published = true) {
+        const picked = await this.db.cricketMatch.findMany({
+            where: {
+                publication: { not: "ARCHIVED" },
+                ...selectedMatches(this.c.ids, published),
+                ...(!published && {
+                    AND: [
+                        {
+                            OR: [
+                                { seriesId: null },
+                                { series: { status: { not: "ARCHIVED" } } },
+                            ],
+                        },
+                    ],
+                }),
+            },
+            select: { id: true },
+        });
+        const ids = picked.map((m) => m.id);
         const key =
             "fantasyplay:cricket:list:" +
-            createHash("sha256")
-                .update([...this.c.ids].sort().join(","))
-                .digest("hex");
+            (published ? "app:" : "admin:") +
+            createHash("sha256").update(ids.sort().join(",")).digest("hex");
         let cache: CricketCache | undefined;
         try {
             cache = await this.cache();
@@ -36,7 +54,7 @@ export class CricketReads {
             if (hit) return z.array(match).parse(JSON.parse(hit));
         } catch {}
         const rows = await this.db.cricketMatch.findMany({
-            where: { id: { in: this.c.ids } },
+            where: { id: { in: ids } },
             orderBy: { id: "asc" },
             select: { summary: true },
         });
@@ -46,10 +64,27 @@ export class CricketReads {
         } catch {}
         return data;
     }
-    async read(id: string, part: "summary" | "players" | "scorecard") {
-        if (!this.c.ids.includes(id))
+    async read(
+        id: string,
+        part: "summary" | "players" | "scorecard",
+        published = true,
+    ) {
+        const visible = await this.db.cricketMatch.findFirst({
+            where: {
+                AND: [{ id }, selectedMatches(this.c.ids, published)],
+            },
+            select: { id: true, squadAt: true },
+        });
+        if (!visible)
             throw new ApiError(404, "NOT_FOUND", "Match not selected");
-        const key = "fantasyplay:cricket:v1:" + id + ":" + part;
+        const key =
+            "fantasyplay:cricket:v1:" +
+            id +
+            ":" +
+            part +
+            (part === "players"
+                ? ":" + (visible.squadAt?.getTime() ?? "pending")
+                : "");
         const interval =
             this.c.intervals[
                 part === "scorecard"

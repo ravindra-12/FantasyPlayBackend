@@ -17,7 +17,11 @@ async function main() {
         const matchId = id.parse(arg),
             ruleset = Number(process.argv[4]);
         if (
-            !c.ids.includes(matchId) ||
+            (!c.ids.includes(matchId) &&
+                !(await prisma.cricketMatch.findFirst({
+                    where: { id: matchId, dashboardSelected: true },
+                    select: { id: true },
+                }))) ||
             !Number.isSafeInteger(ruleset) ||
             ruleset < 0
         )
@@ -34,12 +38,6 @@ async function main() {
         return;
     }
     if (action && action !== "run") throw Error();
-    if (!c.budget || !c.ids.length) {
-        console.log(
-            "Cricket polling disabled. Configure a daily budget and selected match IDs.",
-        );
-        return;
-    }
     const worker = new CricketWorker(
         prisma,
         c,
@@ -52,15 +50,19 @@ async function main() {
     const stop = new AbortController();
     for (const sig of ["SIGTERM", "SIGINT"] as const)
         process.once(sig, () => stop.abort());
+    let nextScheduled = 0;
     while (!stop.signal.aborted) {
         try {
-            await worker.tick();
+            const now = Date.now(),
+                pendingOnly = now < nextScheduled;
+            await worker.tick(pendingOnly);
+            if (!pendingOnly) nextScheduled = now + c.tickMs;
         } catch {
             console.error("Cricket sync unavailable; the worker will retry.");
         }
-        await sleep(c.tickMs, undefined, { signal: stop.signal }).catch(
-            () => {},
-        );
+        await sleep(Math.min(c.tickMs, c.queueMs), undefined, {
+            signal: stop.signal,
+        }).catch(() => {});
     }
 }
 main()

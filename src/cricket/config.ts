@@ -43,6 +43,7 @@ export function cricketConfig(env: NodeJS.ProcessEnv = process.env) {
         resetMinute: integer("CRICKET_RESET_MINUTE_UTC", 0, 0, 1439),
         ttl: integer("CRICKET_CACHE_SECONDS", 60, 1, 86400),
         reconcileMs: integer("CRICKET_RECONCILE_SECONDS", 300, 1, 86400) * 1000,
+        queueMs: integer("CRICKET_QUEUE_SECONDS", 5, 1, 86400) * 1000,
         tickMs: integer("CRICKET_WORKER_SECONDS", 300, 1, 86400) * 1000,
     };
 }

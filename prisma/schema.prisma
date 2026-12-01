@@ -71,7 +71,19 @@ model UserStatusHistory {
   @@index([userId, createdAt])
 }
 
+enum MatchPublication {
+  ACTIVE
+  INACTIVE
+  ARCHIVED
+}
+
 model CricketMatch {
+  publication MatchPublication @default(INACTIVE)
+  seriesId String? @db.Uuid
+  series CricketCatalogSeries? @relation(fields: [seriesId], references: [id])
+  @@index([seriesId])
+  dashboardSelected Boolean @default(false)
+  follow Boolean @default(false)
   id String @id @db.Uuid
   summary Json
   updatedAt DateTime @db.Timestamptz(3)
@@ -80,6 +92,7 @@ model CricketMatch {
   scoreAt DateTime? @db.Timestamptz(3)
   finalHash String?
   finalized Boolean @default(false)
+  contests Contest[]
   members CricketMember[]
 }
 
@@ -109,6 +122,7 @@ model CricketJob {
 }
 
 model CricketDay {
+  adminBudget Int?
   day String @id
   charged Int @default(0)
   estimatedHits Int @default(0)
@@ -164,4 +178,41 @@ model AdminRefreshToken {
   used Boolean @default(false)
   expiresAt DateTime @db.Timestamptz(3)
   @@index([sessionId])
+}
+
+enum SeriesStatus {
+  DRAFT
+  ACTIVE
+  INACTIVE
+  ARCHIVED
+}
+
+model CricketCatalogSeries {
+  status SeriesStatus @default(DRAFT)
+  matches CricketMatch[]
+  id String @id @db.Uuid
+  name String
+  fixtures Json?
+  refreshedAt DateTime? @db.Timestamptz(3)
+}
+model CricketCatalogPage {
+  key String @id
+  fixtures Json
+  fetchedAt DateTime @db.Timestamptz(3)
+}
+
+model Contest {
+  id String @id @default(uuid()) @db.Uuid
+  matchId String @db.Uuid
+  match CricketMatch @relation(fields:[matchId],references:[id])
+  name String
+  description String
+  capacity Int
+  entriesPerUser Int
+  reward String
+  rewardTiers Json @default("[]")
+  deadline DateTime @db.Timestamptz(3)
+  published Boolean @default(false)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  @@index([matchId,published,deadline])
 }

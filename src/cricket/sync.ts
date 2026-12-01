@@ -1,3 +1,4 @@
+import { linkSeries } from "./series.js";
 import { createHash, randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { z } from "zod";
@@ -17,11 +18,16 @@ import {
 
 export const command = z.discriminatedUnion("endpoint", [
     z.strictObject({
-        endpoint: z.enum(["matches", "currentMatches"]),
+        endpoint: z.enum(["series", "matches", "currentMatches"]),
         offset: z.number().int().min(0).default(0),
     }),
     z.strictObject({
-        endpoint: z.enum(["match_info", "match_squad", "match_scorecard"]),
+        endpoint: z.enum([
+            "series_info",
+            "match_info",
+            "match_squad",
+            "match_scorecard",
+        ]),
         id: z.uuid(),
     }),
     z.strictObject({
@@ -40,7 +46,11 @@ function jobKey(job: Command) {
 }
 function fromKey(key: string): Command {
     const [endpoint, value, ruleset] = key.split(":");
-    if (endpoint === "matches" || endpoint === "currentMatches")
+    if (
+        endpoint === "series" ||
+        endpoint === "matches" ||
+        endpoint === "currentMatches"
+    )
         return command.parse({ endpoint, offset: Number(value) });
     return command.parse({
         endpoint,
@@ -48,23 +58,71 @@ function fromKey(key: string): Command {
         ...(endpoint === "match_points" ? { ruleset: Number(ruleset) } : {}),
     });
 }
-function selected(c: Config, job: Command) {
-    return c.ids.length > 0 && (!("id" in job) || c.ids.includes(job.id));
+async function selected(db: Prisma.TransactionClient, c: Config, job: Command) {
+    if (job.endpoint === "series") return true;
+    if (job.endpoint === "series_info")
+        return !!(await db.cricketCatalogSeries.findUnique({
+            where: { id: job.id },
+            select: { id: true },
+        }));
+    if (!("id" in job)) return true;
+    const row = await db.cricketMatch.findUnique({
+        where: { id: job.id },
+        select: { publication: true, dashboardSelected: true },
+    });
+    return (
+        row?.publication !== "ARCHIVED" &&
+        (c.ids.includes(job.id) || row?.dashboardSelected === true)
+    );
 }
 export async function enqueue(db: PrismaClient, c: Config, job: Command) {
-    if (!selected(c, job))
-        throw new ApiError(
-            409,
-            "NOT_SELECTED",
-            "Configure selected cricket match IDs first",
-        );
-    const key = jobKey(job);
-    await db.cricketJob.upsert({
-        where: { key },
-        create: { key, due: new Date(0), requested: true },
-        update: { requested: true },
+    return db.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(491726134)`;
+        if (!(await selected(tx, c, job)))
+            throw new ApiError(
+                409,
+                "NOT_SELECTED",
+                "Configure selected cricket match IDs first",
+            );
+        const key = jobKey(job);
+        await tx.cricketJob.upsert({
+            where: { key },
+            create: { key, due: new Date(0), requested: true },
+            update: { requested: true },
+        });
+        return { key };
     });
-    return { key };
+}
+function effectiveBudget(c: Config, override?: number | null) {
+    return override == null
+        ? c.budget
+        : c.budget > 0
+          ? Math.min(override, c.budget)
+          : override;
+}
+async function dailyBudget(db: PrismaClient, c: Config, now: Date) {
+    const { day } = budgetWindow(now, c.resetMinute);
+    const row = await db.cricketDay.findUnique({
+        where: { day },
+        select: { adminBudget: true },
+    });
+    return effectiveBudget(c, row?.adminBudget);
+}
+export function allowance(
+    c: Config,
+    ledger: Prisma.CricketDayGetPayload<{}> | null,
+) {
+    const budget = effectiveBudget(c, ledger?.adminBudget);
+    const spent = Math.max(ledger?.charged ?? 0, ledger?.estimatedHits ?? 0);
+    return {
+        budget,
+        remaining: ledger?.exhausted
+            ? 0
+            : Math.max(
+                  0,
+                  Math.min(budget, ledger?.reportedLimit ?? budget) - spent,
+              ),
+    };
 }
 export async function usage(db: PrismaClient, c: Config, now = new Date()) {
     const { day, end } = budgetWindow(now, c.resetMinute);
@@ -77,17 +135,10 @@ export async function usage(db: PrismaClient, c: Config, now = new Date()) {
             _sum: { cost: true },
         }),
     ]);
-    const spent = Math.max(ledger?.charged ?? 0, ledger?.estimatedHits ?? 0);
     return {
         day,
         resetsAt: end.toISOString(),
-        budget: c.budget,
-        remaining: ledger?.exhausted
-            ? 0
-            : Math.max(
-                  0,
-                  Math.min(c.budget, ledger?.reportedLimit ?? c.budget) - spent,
-              ),
+        ...allowance(c, ledger),
         outboundAttempts: groups
             .filter((g) => g.outcome !== "reserved")
             .reduce((n, g) => n + g._count, 0),
@@ -134,26 +185,71 @@ async function save(
 ) {
     async function summary(raw: unknown) {
         const m = match.parse(raw);
-        if (!c.ids.includes(m.id)) return;
+
         const existing = await tx.cricketMatch.findUnique({
             where: { id: m.id },
         });
+        if (!c.ids.includes(m.id) && !existing?.dashboardSelected) return;
         if (existing?.finalHash && job.endpoint !== "match_scorecard") return;
         const merged = match.parse({ ...(existing?.summary as object), ...m });
+        const relation = await linkSeries(tx, merged);
         await tx.cricketMatch.upsert({
             where: { id: m.id },
-            create: { id: m.id, summary: merged, updatedAt: now },
-            update: { summary: merged, updatedAt: now },
+            create: { ...relation, id: m.id, summary: merged, updatedAt: now },
+            update: { ...relation, summary: merged, updatedAt: now },
         });
     }
-    if (job.endpoint === "matches" || job.endpoint === "currentMatches") {
-        for (const m of schemas[job.endpoint].parse(data)) await summary(m);
+    if (job.endpoint === "series") {
+        for (const entry of schemas.series.parse(data))
+            await tx.cricketCatalogSeries.upsert({
+                where: { id: entry.id },
+                create: entry,
+                update: { name: entry.name },
+            });
+    } else if (job.endpoint === "series_info") {
+        const entry = schemas.series_info.parse(data);
+        await tx.cricketCatalogSeries.update({
+            where: { id: job.id },
+            data: {
+                name: entry.info.name,
+                fixtures: entry.matchList,
+                refreshedAt: now,
+            },
+        });
+    } else if (
+        job.endpoint === "matches" ||
+        job.endpoint === "currentMatches"
+    ) {
+        const fixtures = schemas[job.endpoint].parse(data);
+        const key = jobKey(job);
+        await tx.cricketCatalogPage.upsert({
+            where: { key },
+            create: { key, fixtures, fetchedAt: now },
+            update: { fixtures, fetchedAt: now },
+        });
+        for (const m of fixtures) await summary(m);
     } else if (job.endpoint === "match_info") await summary(data);
     else if (job.endpoint === "match_squad") {
         const teams = squad.parse(data);
-        if (!teams.length || teams.some((t) => !t.players.length))
-            throw new ProviderError("invalid");
-        await tx.cricketMember.deleteMany({ where: { matchId: job.id } });
+        // Upcoming fixtures may have no announced players. Preserve an existing roster.
+        if (!teams.some((team) => team.players.length)) {
+            await tx.cricketMatch.updateMany({
+                where: { id: job.id, squadAt: null },
+                data: { squadAt: now },
+            });
+            return;
+        }
+        const reportedTeams = teams
+            .filter((team) => team.players.length)
+            .map((team) => team.teamName);
+        await tx.cricketMember.deleteMany({
+            where: {
+                matchId: job.id,
+                ...(reportedTeams.length < 2
+                    ? { team: { in: reportedTeams } }
+                    : {}),
+            },
+        });
         for (const team of teams)
             for (const p of team.players) {
                 await tx.cricketPlayer.upsert({
@@ -217,18 +313,22 @@ export class CricketWorker {
         private acquire = acquireLease,
         private clock = () => new Date(),
     ) {}
-    async run(job: Command) {
+    async run(job: Command, automatic = false) {
         const { c } = this;
-        if (!c.budget || !selected(c, job)) return;
+        if (
+            !(await dailyBudget(this.db, c, this.clock())) ||
+            !(await selected(this.db, c, job))
+        )
+            return;
         const release = await this.acquire(jobKey(job));
         if (!release) return;
         try {
-            return await this.dispatch(job);
+            return await this.dispatch(job, automatic);
         } finally {
             await release();
         }
     }
-    private async dispatch(job: Command) {
+    private async dispatch(job: Command, automatic: boolean) {
         const { db, c } = this;
         const key = jobKey(job),
             now = this.clock(),
@@ -238,6 +338,23 @@ export class CricketWorker {
         const token = randomUUID();
         const claim = await db.$transaction(async (tx) => {
             await tx.$executeRaw`SELECT pg_advisory_xact_lock(491726134)`;
+            if ("id" in job && job.endpoint !== "series_info") {
+                const row = await tx.cricketMatch.findUnique({
+                    where: { id: job.id },
+                    select: {
+                        publication: true,
+                        series: { select: { status: true } },
+                    },
+                });
+                if (
+                    row?.publication === "ARCHIVED" ||
+                    (automatic &&
+                        row &&
+                        (row.publication !== "ACTIVE" ||
+                            row.series?.status !== "ACTIVE"))
+                )
+                    return;
+            }
             const existing = await tx.cricketJob.findUnique({ where: { key } });
             if (existing && existing.due > now) return;
             if (
@@ -266,10 +383,11 @@ export class CricketWorker {
                 create: { day },
                 update: {},
             });
+            const budget = effectiveBudget(c, usage.adminBudget);
             if (
                 usage.exhausted ||
                 Math.max(usage.charged, usage.estimatedHits) + cost >
-                    Math.min(c.budget, usage.reportedLimit ?? c.budget)
+                    Math.min(budget, usage.reportedLimit ?? budget)
             )
                 return;
             // Avoid dispatch across a quota reset during the 10-second transport timeout.
@@ -398,8 +516,8 @@ export class CricketWorker {
         }
         if (!failure) return payload;
     }
-    async tick() {
-        if (!this.c.budget || !this.c.ids.length) return;
+    async tick(pendingOnly = false) {
+        if (!(await dailyBudget(this.db, this.c, this.clock()))) return;
         const pending = await this.db.cricketJob.findMany({
             where: { requested: true, due: { lte: this.clock() } },
             orderBy: { due: "asc" },
@@ -407,7 +525,23 @@ export class CricketWorker {
         const jobs = new Map<string, Command>();
         const add = (job: Command) => jobs.set(jobKey(job), job);
         for (const row of pending) add(fromKey(row.key));
-        for (const id of this.c.ids) {
+        if (pendingOnly) {
+            for (const job of jobs.values()) await this.run(job);
+            return;
+        }
+        const followed = await this.db.cricketMatch.findMany({
+            where: {
+                publication: "ACTIVE",
+                follow: true,
+                dashboardSelected: true,
+                series: { status: "ACTIVE" },
+            },
+            select: { id: true },
+        });
+        for (const id of new Set([
+            ...this.c.ids,
+            ...followed.map((m) => m.id),
+        ])) {
             const row = await this.db.cricketMatch.findUnique({
                 where: { id },
             });
@@ -444,7 +578,9 @@ export class CricketWorker {
                     add({ endpoint: "match_scorecard", id });
             } else if (!ended(m)) add({ endpoint: "match_info", id });
         }
-        for (const job of jobs.values()) await this.run(job);
+        const manual = new Set(pending.map((row) => row.key));
+        for (const job of jobs.values())
+            await this.run(job, !manual.has(jobKey(job)));
     }
 }
 async function acquireLease(key: string) {
@@ -460,5 +596,4 @@ async function acquireLease(key: string) {
             )
             .catch(() => {});
     };
-
 }
